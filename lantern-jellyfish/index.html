@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lantern Jellyfish</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:Inter,system-ui,sans-serif}
+  #stage{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{width:min(100vw,56.25vh);height:auto;display:block;background:#02050a}
+  #ui{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);display:flex;gap:10px;align-items:center;
+      background:rgba(10,16,24,.72);padding:8px 12px;border-radius:999px;color:#dfe8ee;font-size:13px;backdrop-filter:blur(6px)}
+  button{background:#ffb347;color:#140a00;border:0;border-radius:999px;padding:6px 14px;font-weight:600;cursor:pointer}
+  input[type=range]{width:min(46vw,280px);accent-color:#ffb347}
+  #time{font-variant-numeric:tabular-nums;min-width:58px}
+  body.render #ui{display:none}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c" width="1080" height="1920"></canvas></div>
+<div id="ui">
+  <button id="play">Play ▶</button>
+  <input id="scrub" type="range" min="0" max="15" step="0.001" value="0">
+  <span id="time">0.00 s</span>
+</div>
+<script>
+/* Lantern Jellyfish — 15 s, 1080x1920, 30 fps.
+   Everything is a pure function of one time value t (seconds), so the piece
+   can be scrubbed and rendered frame by frame. Randomness is seeded. */
+
+const W = 1080, H = 1920, DUR = 15, FPS = 30;
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+
+// ---------- helpers ----------
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const expoOut = x => x >= 1 ? 1 : 1 - Math.pow(2, -10 * Math.max(0, x));
+const cubicOut = x => 1 - Math.pow(1 - clamp(x), 3);
+const sineIO = x => -(Math.cos(Math.PI * clamp(x)) - 1) / 2;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+function rng(seed) {
+  return function () {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+// ---------- palette: 1 dark, 1 brand (amber lantern), 1 accent (cyan, climax + key word only) ----------
+const TEXT = '#f3efe6';
+const ACCENT = [126, 243, 255];
+const SANS = 'Inter, "Helvetica Neue", Arial, sans-serif';
+const SERIF = 'Georgia, "Bitstream Charter", Caladea, "DejaVu Serif", serif';
+
+// ---------- timeline ----------
+const R = 150;           // bell radius (world px)
+const HIT = 9.5;         // climax frame (285)
+const PULSES = [
+  { tp: 2.6, d: 160, A: 0.30, W: 0.10, C: 0.15 },
+  { tp: 5.0, d: 150, A: 0.28, W: 0.10, C: 0.15 },
+  { tp: 6.9, d: 130, A: 0.26, W: 0.09, C: 0.14 },
+  { tp: HIT, d: 240, A: 1.00, W: 0.18, C: 0.20 },   // long wind-up, big contraction
+];
+const LINE1 = { str: 'Light the', start: 10.2, stagger: 0.045 };
+const LINE2 = { str: 'deep.', start: 10.85, stagger: 0.07 };
+
+// Jellyfish body: position on an arc, squash/stretch with volume kept (sx*sy = 1)
+function jelly(t) {
+  const x = 540 + 38 * Math.sin(0.42 * t + 0.3) + 22 * Math.sin(0.9 * t + 1.7);
+  let y = 1250 - 6 * Math.sin(1.1 * t);
+  let def = 0.015 * Math.sin(2.1 * t);                       // idle breathing
+  for (const p of PULSES) {
+    const u = t - p.tp;
+    if (u > 0) y -= p.d * expoOut(u / 1.7);                   // rise, decelerating
+    if (u > -p.A && u <= 0) {                                 // anticipation: dip + widen
+      const k = sineIO((u + p.A) / p.A);
+      y += 0.2 * p.d * k;
+      def += p.W * k;
+    } else if (u > 0) {
+      y += 0.2 * p.d * (1 - expoOut(u / 0.5));
+      if (u <= 0.22) def += lerp(p.W, -p.C, cubicOut(u / 0.22));       // contract + stretch
+      else { const v = u - 0.22; def += -p.C * Math.exp(-3.2 * v) * Math.cos(7.5 * v); } // damped wobble
+    }
+  }
+  y -= 25 * sineIO((t - 11.5) / 3.5);                         // settle drift
+  const sx = 1 + def;
+  return { x, y, sx, sy: 1 / sx };
+}
+const tiltAt = t => (jelly(t + 0.05).x - jelly(t - 0.05).x) / 0.1 * 0.004;
+
+// Core light level: dim set-up, flare per pulse, big flare on the hit, steady after
+function glow(t) {
+  let g = 0.42 + 0.18 * sineIO(t / 2.5) + 0.08 * smooth(4, 8, t);
+  for (const p of PULSES.slice(0, 3)) {
+    const u = t - p.tp;
+    if (u > -p.A && u <= 0) g -= 0.08 * sineIO((u + p.A) / p.A);
+    else if (u > 0) g += -0.08 * Math.exp(-10 * u) + 0.25 * (1 - Math.exp(-10 * u)) * Math.exp(-2 * u);
+  }
+  if (t > 8.4 && t < HIT) g = lerp(g, 0.2, sineIO((t - 8.4) / 1.0));
+  if (t >= HIT) g = 1.0 + 1.1 * Math.exp(-2.2 * (t - HIT));
+  return g * (1 + 0.05 * Math.sin(1.6 * t) + 0.03 * Math.sin(4.3 * t + 1));
+}
+
+// Camera: lagged follow, slow push-in, punch on the hit, shake on impact only
+function camera(t) {
+  const jl = jelly(t - 0.4);
+  const cam = { x: 540 + (jl.x - 540) * 0.35, y: 960 + (jl.y - 1250) * 0.65, s: 1, shx: 0, shy: 0 };
+  if (t < HIT) cam.s = 1 + 0.06 * sineIO(t / HIT);
+  else {
+    const u = t - HIT;
+    cam.s = 1 + 0.14 * (1 - expoOut(u / 0.6)) + 0.025 * sineIO((t - 11.5) / 3.5);
+    if (u < 0.25) { const a = 5 * Math.pow(1 - u / 0.25, 2); cam.shx = a * Math.sin(u * 95); cam.shy = a * Math.cos(u * 83); }
+  }
+  return cam;
+}
+const tension = t => (t < HIT ? smooth(8.4, 9.3, t) : 0);
+
+// ---------- seeded scene data ----------
+const R2 = rng(2024);
+const mk = (n, f) => Array.from({ length: n }, f);
+const SNOW = mk(150, () => ({ x: R2() * W, y: R2() * H * 1.3, r: 0.8 + R2() * 1.6, a: 0.10 + R2() * 0.22, v: 6 + R2() * 14, ph: R2() * 6.28 }));
+const PLANK = mk(95, () => ({ x: R2() * W, y: R2() * H * 1.3, r: 1.5 + R2() * 2.2, a: 0.22 + R2() * 0.25, v: 3 + R2() * 8, ph: R2() * 6.28 }));
+const BOKEH = mk(7, () => ({ x: R2() * W, y: R2() * H * 1.4, r: 40 + R2() * 80, a: 0.03 + R2() * 0.035, v: 10 + R2() * 10, ph: R2() * 6.28 }));
+const FAR = [{ x: 170, y: 560, sc: 0.22, ph: 0.4 }, { x: 905, y: 1380, sc: 0.17, ph: 2.1 }, { x: 830, y: 300, sc: 0.13, ph: 4.0 }];
+const R1 = rng(7);
+const TENT = mk(16, (_, k) => ({ m: -0.92 + 1.84 * (k / 15) + (R1() - 0.5) * 0.05, len: 360 + R1() * 200, ph: R1() * 6.28, w: 1.2 + R1() * 1.4 }));
+const ARMS = [-0.25, -0.08, 0.08, 0.25].map((m, i) => ({ m, len: 230 + i % 2 * 50, ph: i * 1.7 }));
+
+// parallax layer -> screen (f = 0 locked to screen, 1 = moves with the subject)
+function lp(x, y, f, cam, span) {
+  const s = 1 + (cam.s - 1) * f;
+  const sx = x - (cam.x - 540) * f;
+  let sy = y - (cam.y - 960) * f;
+  sy = ((sy % span) + span) % span - (span - H) / 2;
+  return [(sx - 540) * s + 540 + cam.shx * f, (sy - 960) * s + 960 + cam.shy * f, s];
+}
+const worldToScreen = (x, y, cam) => [(x - cam.x) * cam.s + 540 + cam.shx, (y - cam.y) * cam.s + 960 + cam.shy];
+
+// ---------- drawing ----------
+const yb = m => R * 0.18 * (1 - m * m);   // bell margin curve (perspective lip)
+
+function bellPath(c) {
+  c.beginPath();
+  c.moveTo(-R, 0);
+  c.bezierCurveTo(-R, -R * 0.78, -R * 0.62, -R * 1.15, 0, -R * 1.15);
+  c.bezierCurveTo(R * 0.62, -R * 1.15, R, -R * 0.78, R, 0);
+  const n = 10;
+  for (let k = 0; k < n; k++) {
+    const m1 = 1 - 2 * (k + 1) / n, mm = 1 - (2 * k + 1) / n;
+    c.quadraticCurveTo(mm * R, yb(mm) + 16, m1 * R, yb(m1));
+  }
+  c.closePath();
+}
+
+function anchor(t, m, yOff = 4) {
+  const j = jelly(t), tilt = tiltAt(t);
+  const lx = m * R * j.sx, ly = yb(m) * j.sy + yOff;
+  return [j.x + lx * Math.cos(tilt) - ly * Math.sin(tilt), j.y + lx * Math.sin(tilt) + ly * Math.cos(tilt)];
+}
+
+// tentacle points: each segment samples the bell's past -> trailing drag + follow-through
+function strand(t, m, len, ph, N, lag, yOff, swayK) {
+  const pts = [];
+  for (let i = 0; i <= N; i++) {
+    const [ax, ay] = anchor(t - i * lag, m, yOff);
+    let px = ax + (3 + i * 1.4 * swayK) * Math.sin(1.3 * t - i * 0.28 + ph) * (0.6 + 0.4 * Math.sin(0.3 * t + ph)) + m * i * 1.2;
+    for (const p of PULSES) {
+      const u = t - p.tp - i * 0.02;
+      if (u > 0) px += Math.sign(m || 1) * (10 + p.d * 0.04) * (i / N) * Math.exp(-2.4 * u) * Math.sin(5.5 * u);
+    }
+    pts.push([px, ay + i * len / N]);
+  }
+  return pts;
+}
+
+function strokeCurve(c, pts) {
+  c.beginPath(); c.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+    c.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+  }
+  c.stroke();
+}
+
+function drawBackground(t, cam) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0c2433'); g.addColorStop(0.35, '#061522'); g.addColorStop(1, '#010309');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  // surface light from top-left (key light), parallax 0.2
+  const ti = (1 - 0.55 * tension(t)) * (t >= HIT ? 1.15 : 1);
+  const oy = -(cam.y - 960) * 0.2 - 260, ox = 160 - (cam.x - 540) * 0.2;
+  ctx.globalCompositeOperation = 'lighter';
+  for (let k = 0; k < 5; k++) {
+    const a = 0.32 + k * 0.13 + 0.03 * Math.sin(0.25 * t + k * 1.3);
+    const len = 2700, wEnd = 120 + k * 35;
+    const ex = ox + Math.sin(a) * len, ey = oy + Math.cos(a) * len;
+    const nx = Math.cos(a) * wEnd, ny = -Math.sin(a) * wEnd;
+    const rg = ctx.createLinearGradient(ox, oy, ex, ey);
+    rg.addColorStop(0, `rgba(140,200,230,${0.055 * ti})`); rg.addColorStop(0.6, 'rgba(140,200,230,0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(ex + nx, ey + ny); ctx.lineTo(ex - nx, ey - ny); ctx.closePath(); ctx.fill();
+  }
+
+  // far: marine snow (parallax 0.3)
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = 'rgb(170,195,210)';
+  for (const p of SNOW) {
+    const [x, y] = lp(p.x + 6 * Math.sin(0.5 * t + p.ph), p.y + t * p.v, 0.3, cam, H * 1.3);
+    ctx.globalAlpha = p.a; ctx.beginPath(); ctx.arc(x, y, p.r, 0, 7); ctx.fill();
+  }
+
+  // far: distant, desaturated jellies (parallax 0.45)
+  for (const f of FAR) {
+    const [x, y, s] = lp(f.x, f.y - 12 * t, 0.45, cam, H * 1.3);
+    const b = 1 + 0.06 * Math.sin(1.7 * t + f.ph);
+    const sc = f.sc * s;
+    ctx.save(); ctx.translate(x, y); ctx.scale(sc * b, sc / b);
+    ctx.globalAlpha = 0.11; ctx.fillStyle = 'rgb(130,165,195)'; bellPath(ctx); ctx.fill();
+    ctx.globalAlpha = 0.07; ctx.strokeStyle = 'rgb(130,165,195)'; ctx.lineWidth = 6;
+    for (let k = -2; k <= 2; k++) { ctx.beginPath(); ctx.moveTo(k * 50, 20); ctx.quadraticCurveTo(k * 60 + 40 * Math.sin(t + k), 260, k * 50, 520); ctx.stroke(); }
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPlankton(t, cam) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const j = jelly(t);
+  const [jx, jy] = worldToScreen(j.x, j.y - R * 0.45, cam);
+  const u = t - HIT, RMAX = 1500 * cam.s;
+  const rs = u >= 0 ? RMAX * cubicOut(u / 2.0) : -1;
+  for (const p of PLANK) {
+    const [x, y, s] = lp(p.x + 9 * Math.sin(0.4 * t + p.ph), p.y + t * p.v, 0.7, cam, H * 1.3);
+    let lit = 0;
+    if (u >= 0) {
+      const d = Math.hypot(x - jx, y - jy);
+      lit = Math.exp(-Math.pow((d - rs) / 60, 2));
+      if (d < rs && d < RMAX) {
+        const upass = 2.0 * (1 - Math.cbrt(1 - d / RMAX));
+        lit = Math.max(lit, 0.65 * Math.exp(-0.9 * (u - upass)) * (0.75 + 0.25 * Math.sin(6 * t + p.ph * 3)));
+      }
+    }
+    const r = p.r * s * (1 + 0.8 * lit);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = p.a * (1 - 0.5 * tension(t)) * (1 - lit) ;
+    ctx.fillStyle = 'rgb(150,180,200)';
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+    if (lit > 0.01) {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = 1;
+      const gg = ctx.createRadialGradient(x, y, 0, x, y, r * 6);
+      gg.addColorStop(0, `rgba(${ACCENT},${0.9 * lit})`); gg.addColorStop(1, `rgba(${ACCENT},0)`);
+      ctx.fillStyle = gg; ctx.beginPath(); ctx.arc(x, y, r * 6, 0, 7); ctx.fill();
+    }
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+
+function drawJelly(t, cam) {
+  const G = glow(t), Gc = Math.min(G, 1.4), a = clamp(0.55 + 0.4 * G, 0, 1);
+  const j = jelly(t), tilt = tiltAt(t);
+  ctx.setTransform(cam.s, 0, 0, cam.s, 540 - cam.x * cam.s + cam.shx, 960 - cam.y * cam.s + cam.shy);
+
+  // environment dims during the wind-up
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+
+  // soft pool of light behind the subject
+  ctx.globalCompositeOperation = 'lighter';
+  let g = ctx.createRadialGradient(j.x, j.y - 40, 0, j.x, j.y - 40, 560);
+  g.addColorStop(0, `rgba(255,150,60,${clamp(0.11 * G)})`); g.addColorStop(1, 'rgba(255,150,60,0)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(j.x, j.y - 40, 560, 0, 7); ctx.fill();
+
+  // tentacles: wide faint pass + thin bright pass
+  ctx.lineCap = 'round';
+  for (const tn of TENT) {
+    const pts = strand(t, tn.m, tn.len, tn.ph, 24, 0.03, 4, 1);
+    const last = pts[pts.length - 1];
+    const lg = ctx.createLinearGradient(pts[0][0], pts[0][1], last[0], last[1]);
+    lg.addColorStop(0, `rgba(255,200,150,${0.55 * Gc / 1.4 + 0.15})`); lg.addColorStop(1, 'rgba(255,200,150,0)');
+    ctx.strokeStyle = lg;
+    ctx.globalAlpha = 0.18; ctx.lineWidth = tn.w * 4; strokeCurve(ctx, pts);
+    ctx.globalAlpha = 1; ctx.lineWidth = tn.w; strokeCurve(ctx, pts);
+  }
+
+  // oral arms: frilled ribbons
+  for (const arm of ARMS) {
+    const N = 18, pts = strand(t, arm.m, arm.len, arm.ph, N, 0.04, R * 0.08, 0.7);
+    const left = [], right = [];
+    for (let i = 0; i <= N; i++) {
+      const p = pts[i], q = pts[Math.min(N, i + 1)], o = pts[Math.max(0, i - 1)];
+      let dx = q[0] - o[0], dy = q[1] - o[1]; const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
+      const w = 16 * Math.pow(1 - i / N, 0.7) * (1 + 0.35 * Math.sin(i * 1.3 - 4 * t + arm.ph));
+      left.push([p[0] - dy * w, p[1] + dx * w]); right.push([p[0] + dy * w, p[1] - dx * w]);
+    }
+    ctx.beginPath(); ctx.moveTo(left[0][0], left[0][1]);
+    for (const p of left) ctx.lineTo(p[0], p[1]);
+    for (let i = right.length - 1; i >= 0; i--) ctx.lineTo(right[i][0], right[i][1]);
+    ctx.closePath();
+    const ag = ctx.createLinearGradient(pts[0][0], pts[0][1], pts[N][0], pts[N][1]);
+    ag.addColorStop(0, `rgba(255,190,130,${0.28 * Gc / 1.4 + 0.1})`); ag.addColorStop(1, 'rgba(255,190,130,0)');
+    ctx.fillStyle = ag; ctx.fill();
+  }
+
+  // bell
+  ctx.save();
+  ctx.translate(j.x, j.y); ctx.rotate(tilt); ctx.scale(j.sx, j.sy);
+  ctx.globalCompositeOperation = 'source-over';
+  bellPath(ctx);
+  g = ctx.createRadialGradient(0, -R * 0.45, 10, 0, -R * 0.3, R * 1.25);
+  g.addColorStop(0, `rgba(255,226,170,${0.55 * a})`);
+  g.addColorStop(0.45, `rgba(255,170,70,${0.42 * a})`);
+  g.addColorStop(1, `rgba(200,80,30,${0.2 * a})`);
+  ctx.fillStyle = g; ctx.fill();
+
+  // lantern ribs + bands, clipped to the bell
+  ctx.save(); bellPath(ctx); ctx.clip();
+  ctx.strokeStyle = `rgba(255,205,140,${0.38 * a})`; ctx.lineWidth = 2.2;
+  for (let k = -3; k <= 3; k++) {
+    const m = k / 3.6;
+    ctx.beginPath(); ctx.moveTo(0, -R * 1.15); ctx.quadraticCurveTo(m * R * 1.25, -R * 0.6, m * R, yb(m)); ctx.stroke();
+  }
+  for (const hy of [-0.88, -0.55, -0.22]) {
+    const y = hy * R, rx = R * Math.sqrt(Math.max(0, 1 - Math.pow(y / (R * 1.15), 2))) * 1.02;
+    ctx.beginPath(); ctx.ellipse(0, y, rx, 10 + (1 + hy) * 10, 0, 0, Math.PI); ctx.stroke();
+  }
+  // key light highlight, top-left (matches the surface rays)
+  g = ctx.createRadialGradient(-R * 0.45, -R * 0.9, 0, -R * 0.45, -R * 0.9, R * 0.55);
+  g.addColorStop(0, 'rgba(255,245,225,0.22)'); g.addColorStop(1, 'rgba(255,245,225,0)');
+  ctx.fillStyle = g; ctx.fillRect(-R, -R * 1.3, R * 2, R * 1.5);
+  ctx.restore();
+
+  // rim
+  ctx.strokeStyle = `rgba(255,232,195,${0.6 * a})`; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-R, 0);
+  ctx.bezierCurveTo(-R, -R * 0.78, -R * 0.62, -R * 1.15, 0, -R * 1.15);
+  ctx.bezierCurveTo(R * 0.62, -R * 1.15, R, -R * 0.78, R, 0); ctx.stroke();
+
+  // the flame: core glow only (additive)
+  ctx.globalCompositeOperation = 'lighter';
+  const fl = 1 + 0.06 * Math.sin(7.1 * t) + 0.04 * Math.sin(13.3 * t + 1) + 0.03 * Math.sin(23 * t + 2);
+  const cr = R * 0.9 * Math.min(1.6, 0.6 + 0.5 * G) * fl;
+  g = ctx.createRadialGradient(0, -R * 0.42, 0, 0, -R * 0.42, cr);
+  g.addColorStop(0, `rgba(255,244,210,${clamp(0.85 * G * fl)})`);
+  g.addColorStop(0.25, `rgba(255,190,90,${clamp(0.55 * G)})`);
+  g.addColorStop(1, 'rgba(255,120,40,0)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, -R * 0.42, cr, 0, 7); ctx.fill();
+  ctx.restore();
+
+  // halo around the core
+  ctx.globalCompositeOperation = 'lighter';
+  const hx = j.x, hy = j.y - R * 0.45 * j.sy, hr = 260 + 180 * Gc;
+  g = ctx.createRadialGradient(hx, hy, 0, hx, hy, hr);
+  g.addColorStop(0, `rgba(255,170,80,${clamp(0.16 * G)})`); g.addColorStop(1, 'rgba(255,170,80,0)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(hx, hy, hr, 0, 7); ctx.fill();
+
+  // climax: warm flash + cyan ripple ring
+  const u = t - HIT;
+  if (u >= 0 && u < 2.2) {
+    const fr = 1100;
+    g = ctx.createRadialGradient(hx, hy, 0, hx, hy, fr);
+    g.addColorStop(0, `rgba(255,190,110,${0.5 * Math.exp(-3.5 * u)})`); g.addColorStop(1, 'rgba(255,190,110,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(hx, hy, fr, 0, 7); ctx.fill();
+    const k = clamp(u / 2.0), rr = 1500 * cubicOut(k), fade = Math.pow(1 - k, 1.5);
+    ctx.strokeStyle = `rgba(${ACCENT},${0.10 * fade})`; ctx.lineWidth = 26 * (1 - k) + 4;
+    ctx.beginPath(); ctx.arc(hx, hy, rr, 0, 7); ctx.stroke();
+    ctx.strokeStyle = `rgba(${ACCENT},${0.32 * fade})`; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(hx, hy, rr, 0, 7); ctx.stroke();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function drawForeground(t, cam) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of BOKEH) {
+    const [x, y, s] = lp(p.x + 20 * Math.sin(0.2 * t + p.ph), p.y + t * p.v, 1.4, cam, H * 1.4);
+    const r = p.r * s, g = ctx.createRadialGradient(x, y, r * 0.2, x, y, r);
+    g.addColorStop(0, `rgba(120,165,195,${p.a})`); g.addColorStop(1, 'rgba(120,165,195,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  // vignette + wind-up dim
+  const v = ctx.createRadialGradient(540, 940, 480, 540, 940, 1250);
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,0.78)');
+  ctx.fillStyle = v; ctx.fillRect(0, 0, W, H);
+}
+
+function letterOffsets(str) {
+  const out = [];
+  for (let i = 0; i < str.length; i++) out.push(ctx.measureText(str.slice(0, i)).width);
+  return out;
+}
+
+function drawText(t) {
+  if (t < LINE1.start) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.textBaseline = 'alphabetic';
+  const bob = 3 * Math.sin(1.2 * t);
+
+  // line 1: letters rise through a mask
+  ctx.font = `300 94px ${SANS}`;
+  const w1 = ctx.measureText(LINE1.str).width, off1 = letterOffsets(LINE1.str), b1 = 400 + bob;
+  ctx.save(); ctx.beginPath(); ctx.rect(0, b1 - 105, W, 130); ctx.clip();
+  ctx.fillStyle = TEXT;
+  for (let i = 0; i < LINE1.str.length; i++) {
+    const u = clamp((t - (LINE1.start + i * LINE1.stagger)) / 0.7);
+    if (u <= 0) continue;
+    ctx.globalAlpha = clamp(u * 3);
+    ctx.fillText(LINE1.str[i], 540 - w1 / 2 + off1[i], b1 + 100 * (1 - expoOut(u)));
+  }
+  ctx.restore();
+
+  // line 2: "deep." in the accent + a second typeface; each letter sinks into place and keeps bobbing
+  ctx.font = `italic 600 172px ${SERIF}`;
+  const w2 = ctx.measureText(LINE2.str).width, off2 = letterOffsets(LINE2.str), b2 = 590 + bob;
+  ctx.fillStyle = `rgb(${ACCENT})`;
+  for (let i = 0; i < LINE2.str.length; i++) {
+    const v = t - (LINE2.start + i * LINE2.stagger);
+    if (v <= 0) continue;
+    ctx.globalAlpha = clamp(v / 0.15);
+    const dy = -80 * Math.exp(-5 * v) * Math.cos(9 * v) + 4 * Math.sin(1.5 * t + i * 0.7) * smooth(0, 1, v);
+    ctx.fillText(LINE2.str[i], 540 - w2 / 2 + off2[i], b2 + dy);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function render(t) {
+  t = clamp(t, 0, DUR - 1e-6);
+  const cam = camera(t);
+  drawBackground(t, cam);
+  drawPlankton(t, cam);
+  // wind-up: everything but the subject goes darker
+  const tz = tension(t);
+  if (tz > 0) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = `rgba(0,0,0,${0.35 * tz})`; ctx.fillRect(0, 0, W, H); }
+  drawJelly(t, cam);
+  drawForeground(t, cam);
+  drawText(t);
+}
+
+// ---------- sound: generated in the browser, seeded, synced to the same timeline ----------
+function buildAudio(ac) {
+  const sr = ac.sampleRate, rnd = rng(99);
+  const master = ac.createGain(); master.gain.value = 0.9;
+  const comp = ac.createDynamicsCompressor(); comp.threshold.value = -10; comp.ratio.value = 4;
+  master.connect(comp); comp.connect(ac.destination);
+
+  const irLen = Math.floor(sr * 3), ir = ac.createBuffer(2, irLen, sr);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < irLen; i++) d[i] = (rnd() * 2 - 1) * Math.pow(1 - i / irLen, 2.6); }
+  const verb = ac.createConvolver(); verb.buffer = ir;
+  const verbOut = ac.createGain(); verbOut.gain.value = 0.35; verb.connect(verbOut); verbOut.connect(master);
+
+  const noiseBuf = ac.createBuffer(1, sr * 2, sr);
+  { const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = rnd() * 2 - 1; }
+
+  const out = (node, dry = 1, wet = 0.4, pan = 0) => {
+    const p = ac.createStereoPanner(); p.pan.value = pan; node.connect(p);
+    const g = ac.createGain(); g.gain.value = dry; p.connect(g); g.connect(master);
+    const w = ac.createGain(); w.gain.value = wet; p.connect(w); w.connect(verb);
+  };
+  const noise = (t0, t1) => { const s = ac.createBufferSource(); s.buffer = noiseBuf; s.loop = true; s.start(t0); s.stop(t1); return s; };
+
+  // music bed (~ -22 dB), cut to silence for the beat before the hit
+  const chord = (freqs, t0, t1, cutoff, gainEnv) => {
+    const bus = ac.createGain(); gainEnv(bus.gain);
+    const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = cutoff;
+    bus.connect(lp); out(lp, 1, 0.6);
+    freqs.forEach((f, i) => {
+      for (const [type, det] of [['sine', -6], ['triangle', 6]]) {
+        const o = ac.createOscillator(); o.type = type; o.frequency.value = f; o.detune.value = det + (i % 2 ? 2 : -2);
+        const g = ac.createGain(); g.gain.value = (type === 'sine' ? 0.6 : 0.25) / freqs.length;
+        o.connect(g); g.connect(bus); o.start(t0); o.stop(t1);
+      }
+    });
+  };
+  chord([73.42, 110, 164.81, 185, 220], 0, 8.6, 900, g => {
+    g.setValueAtTime(0, 0); g.linearRampToValueAtTime(0.08, 2.0); g.setValueAtTime(0.08, 8.35); g.linearRampToValueAtTime(0, 8.5);
+  });
+  chord([146.83, 220, 277.18, 369.99, 440, 659.25], HIT, DUR, 2400, g => {
+    g.setValueAtTime(0, HIT); g.linearRampToValueAtTime(0.1, HIT + 0.15); g.setValueAtTime(0.1, 12.8); g.linearRampToValueAtTime(0, DUR);
+  });
+
+  const whoosh = (tp, str) => {
+    const n = noise(tp - 0.2, tp + 0.8);
+    const bp = ac.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 1.2;
+    bp.frequency.setValueAtTime(250, tp - 0.12); bp.frequency.exponentialRampToValueAtTime(1400, tp + 0.35);
+    const g = ac.createGain(); g.gain.setValueAtTime(0.0001, tp - 0.15);
+    g.gain.exponentialRampToValueAtTime(0.35 * str, tp + 0.05); g.gain.exponentialRampToValueAtTime(0.0001, tp + 0.7);
+    n.connect(bp); bp.connect(g); out(g, 1, 0.5);
+  };
+  const thud = (tp, str) => {
+    const o = ac.createOscillator(); o.frequency.setValueAtTime(95, tp); o.frequency.exponentialRampToValueAtTime(45, tp + 0.3);
+    const g = ac.createGain(); g.gain.setValueAtTime(0.5 * str, tp); g.gain.exponentialRampToValueAtTime(0.0001, tp + 0.35);
+    o.connect(g); out(g, 1, 0.2); o.start(tp); o.stop(tp + 0.4);
+  };
+  PULSES.slice(0, 3).forEach((p, i) => { whoosh(p.tp, 1 - i * 0.1); thud(p.tp, 1 - i * 0.1); });
+
+  // riser 8.5 -> 9.5, cut dead on the hit
+  { const n = noise(8.5, HIT);
+    const hp = ac.createBiquadFilter(); hp.type = 'highpass';
+    hp.frequency.setValueAtTime(300, 8.5); hp.frequency.exponentialRampToValueAtTime(5000, HIT);
+    const g = ac.createGain(); g.gain.setValueAtTime(0.0001, 8.5); g.gain.exponentialRampToValueAtTime(0.3, HIT - 0.01); g.gain.setValueAtTime(0, HIT);
+    n.connect(hp); hp.connect(g); out(g, 1, 0.3);
+    const o = ac.createOscillator(); o.frequency.setValueAtTime(180, 8.5); o.frequency.exponentialRampToValueAtTime(720, HIT);
+    const og = ac.createGain(); og.gain.setValueAtTime(0.0001, 8.5); og.gain.exponentialRampToValueAtTime(0.06, HIT - 0.01); og.gain.setValueAtTime(0, HIT);
+    o.connect(og); out(og, 1, 0.4); o.start(8.5); o.stop(HIT + 0.01); }
+
+  // impact: sub boom + noise body + chime shimmer that follows the ripple
+  { const o = ac.createOscillator(); o.frequency.setValueAtTime(75, HIT); o.frequency.exponentialRampToValueAtTime(30, HIT + 1.4);
+    const g = ac.createGain(); g.gain.setValueAtTime(0.9, HIT); g.gain.exponentialRampToValueAtTime(0.0001, HIT + 1.8);
+    o.connect(g); out(g, 1, 0.3); o.start(HIT); o.stop(HIT + 1.9);
+    const n = noise(HIT, HIT + 0.6); const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 900;
+    const ng = ac.createGain(); ng.gain.setValueAtTime(0.5, HIT); ng.gain.exponentialRampToValueAtTime(0.0001, HIT + 0.5);
+    n.connect(lp); lp.connect(ng); out(ng, 1, 0.5); }
+  const bell = (t0, f, gain, dec, pan, wet = 0.8) => {
+    const o = ac.createOscillator(); o.frequency.value = f;
+    const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(gain, t0 + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dec);
+    o.connect(g); out(g, 1, wet, pan); o.start(t0); o.stop(t0 + dec + 0.05);
+  };
+  [1174.66, 1318.51, 1479.98, 1760, 1975.53, 2349.32, 2637.02, 2959.96, 3520, 3951.07]
+    .forEach((f, k) => bell(HIT + k * 0.07, f, 0.07 - k * 0.004, 2.2, k % 2 ? 0.5 : -0.5));
+
+  // type: soft ticks as letters rise, plinks as "deep." lands
+  for (let i = 0; i < LINE1.str.length; i++) if (LINE1.str[i] !== ' ')
+    bell(LINE1.start + i * LINE1.stagger + 0.05, 2600, 0.03, 0.05, (i / LINE1.str.length - 0.5) * 0.6, 0.2);
+  [587.33, 659.25, 739.99, 880, 987.77].forEach((f, i) =>
+    bell(LINE2.start + i * LINE2.stagger + Math.PI / 18, f, 0.06, 0.6, (i / 4 - 0.5) * 0.6, 0.6));
+}
+
+async function renderAudioBuffer() {
+  const oac = new OfflineAudioContext(2, 48000 * DUR, 48000);
+  buildAudio(oac);
+  return await oac.startRendering();
+}
+
+function wavBase64(buf) {
+  const ch = buf.numberOfChannels, len = buf.length, sr = buf.sampleRate;
+  const dv = new DataView(new ArrayBuffer(44 + len * ch * 2));
+  const ws = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+  ws(0, 'RIFF'); dv.setUint32(4, 36 + len * ch * 2, true); ws(8, 'WAVE'); ws(12, 'fmt ');
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, ch, true); dv.setUint32(24, sr, true);
+  dv.setUint32(28, sr * ch * 2, true); dv.setUint16(32, ch * 2, true); dv.setUint16(34, 16, true); ws(36, 'data'); dv.setUint32(40, len * ch * 2, true);
+  const data = []; for (let c = 0; c < ch; c++) data.push(buf.getChannelData(c));
+  let o = 44; for (let i = 0; i < len; i++) for (let c = 0; c < ch; c++) { dv.setInt16(o, clamp(data[c][i], -1, 1) * 32767, true); o += 2; }
+  const bytes = new Uint8Array(dv.buffer); let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+// hooks for the frame-by-frame renderer
+window.__renderAt = render;
+window.__frame = () => cv.toDataURL('image/png');
+window.__wav = async () => wavBase64(await renderAudioBuffer());
+
+// ---------- player ----------
+const btn = document.getElementById('play'), scrub = document.getElementById('scrub'), tl = document.getElementById('time');
+let playing = false, offset = 0, t0 = 0, ac = null, buf = null, src = null;
+const now = () => ac ? ac.currentTime : performance.now() / 1000;
+const curT = () => playing ? Math.max(0, now() - t0) : offset;
+
+async function play() {
+  if (offset >= DUR - 0.01) offset = 0;
+  try {
+    if (!ac) ac = new AudioContext();
+    await ac.resume();
+    if (!buf) { btn.textContent = '…'; buf = await renderAudioBuffer(); }
+    src = ac.createBufferSource(); src.buffer = buf; src.connect(ac.destination);
+    const at = ac.currentTime + 0.05; src.start(at, offset); t0 = at - offset;
+  } catch (e) { ac = null; t0 = now() - offset; }
+  playing = true; btn.textContent = 'Pause ❚❚';
+}
+function pause() {
+  offset = curT(); playing = false;
+  if (src) { try { src.stop(); } catch (e) {} src = null; }
+  btn.textContent = 'Play ▶';
+}
+btn.onclick = () => playing ? pause() : play();
+scrub.oninput = () => { const was = playing; if (was) pause(); offset = +scrub.value; if (was) play(); else render(offset); };
+addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); btn.click(); } });
+
+if (location.hash === '#render') document.body.classList.add('render');
+else {
+  const loop = () => {
+    let t = curT();
+    if (playing && t >= DUR) { pause(); offset = DUR; t = DUR; }
+    render(t);
+    scrub.value = t; tl.textContent = t.toFixed(2) + ' s';
+    requestAnimationFrame(loop);
+  };
+  render(0); requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
