@@ -1,0 +1,8 @@
+node_modules/
+out/
+__pycache__/
+.cache/
+# Minecraft engine: Mojang textures/sounds extracted from YOUR OWN game. Never commit or share them.
+mc-assets/
+public/mc-preview/
+scripts/mcshort/usage_calib.json
